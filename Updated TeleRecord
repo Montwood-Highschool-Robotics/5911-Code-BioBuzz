@@ -1,0 +1,230 @@
+package org.firstinspires.ftc.teamcode.TeleOps;
+
+import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.hardware.CRServo;
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
+import com.qualcomm.robotcore.util.ElapsedTime;
+
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileWriter;
+import java.util.ArrayList;
+import java.util.Locale;
+
+/**
+ * Same controls as TheBestTeleOP, recorded for up to 30 seconds.
+ * Every loop the powers/positions actually sent to the hardware are logged with a
+ * timestamp. When the 30 s are up (or you press START on gamepad1) the log is saved
+ * to a CSV file that the Playback OpMode replays.
+ *
+ * Gamepad1: joysticks = drive, dpad_up / dpad_down = flower ramp
+ * Gamepad2: triggers = intake, bumpers = carrier,
+ *           square / dpad_left / dpad_down / dpad_right / dpad_up = outtake speeds,
+ *           triangle = outtake off
+ */
+@TeleOp(name = "Record Drive (30s)", group = "Record")
+public class TeleRecord extends LinearOpMode {
+
+    public static final String FILE_PATH = "/sdcard/FIRST/recorded_drive.csv";
+    public static final double RECORD_SECONDS = 30.0;
+
+    // CSV column layout (shared with Playback). Values are the final hardware outputs.
+    public static final int T = 0;
+    public static final int FL = 1, BL = 2, FR = 3, BR = 4;
+    public static final int OUTTAKE = 5, OUTTAKE2 = 6;
+    public static final int INTAKE = 7, CARRIER = 8;
+    public static final int FLOWER = 9;
+    public static final int COLUMNS = 10;
+
+    private DcMotor FLW, BLW, FRW, BRW, Outtake, Outtake2, Intake;
+    private CRServo Carrier;
+    private Servo Flower_Ramp;
+
+    private final ArrayList<double[]> frames = new ArrayList<>();
+
+    /**
+     * Single source of truth for motor modes. Playback calls this too, so the two
+     * OpModes can never get out of sync. (Same as TheBestTeleOP: no direction
+     * reversing, the sign flips are done in the drive math.)
+     */
+    public static void configureMotors(DcMotor FLW, DcMotor BLW, DcMotor FRW, DcMotor BRW) {
+        for (DcMotor m : new DcMotor[]{FLW, BLW, FRW, BRW}) {
+            m.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+            m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        }
+    }
+
+    @Override
+    public void runOpMode() {
+        FRW = hardwareMap.dcMotor.get("FRW");
+        FLW = hardwareMap.dcMotor.get("FLW");
+        BRW = hardwareMap.dcMotor.get("BRW");
+        BLW = hardwareMap.dcMotor.get("BLW");
+        Intake = hardwareMap.dcMotor.get("Intake");
+        Outtake = hardwareMap.dcMotor.get("Outtake");
+        Outtake2 = hardwareMap.dcMotor.get("Outtake2");
+        Carrier = hardwareMap.crservo.get("Carrier");
+        Flower_Ramp = hardwareMap.servo.get("Flower_Ramp");
+
+        configureMotors(FLW, BLW, FRW, BRW);
+
+        telemetry.addData("Status", "Ready. Press PLAY - recording starts immediately.");
+        telemetry.addData("Length", "%.0f seconds (START on gamepad1 ends early)", RECORD_SECONDS);
+        telemetry.update();
+
+        waitForStart();
+
+        double batteryVoltage = getBatteryVoltage();
+        ElapsedTime timer = new ElapsedTime();
+
+        // Outtake speed is "latched": it stays at the last chosen speed until triangle.
+        double outtakePower = 0;
+        // Servo holds its last commanded position. NaN = "not commanded yet",
+        // which Playback treats as "leave this servo alone".
+        double flowerPos = Double.NaN;
+
+        while (opModeIsActive() && timer.seconds() < RECORD_SECONDS) {
+            double t = timer.seconds();
+
+            // ---- Drive (gamepad1) ----
+            double y = -gamepad1.left_stick_y;
+            double x = gamepad1.left_stick_x;
+            double rx = -.8 * (-gamepad1.right_stick_x);
+
+            double denominator = Math.max(Math.abs(y) + Math.abs(x) + Math.abs(rx), .65);
+            double frontLeftPower = (y + x + rx) / denominator;
+            double backLeftPower = (y - x + rx) / denominator;
+            double frontRightPower = (y - x - rx) / denominator;
+            double backRightPower = (y + x - rx) / denominator;
+
+            double fl = -frontLeftPower;
+            double bl = -backLeftPower;
+            double fr = frontRightPower;
+            double br = backRightPower;
+
+            FLW.setPower(fl);
+            BLW.setPower(bl);
+            FRW.setPower(fr);
+            BRW.setPower(br);
+
+            // ---- Flower ramp (gamepad1 dpad) ----
+            if (gamepad1.dpad_down) {
+                flowerPos = 90;
+                Flower_Ramp.setPosition(flowerPos);
+            }
+            if (gamepad1.dpad_up) {
+                flowerPos = 180;
+                Flower_Ramp.setPosition(flowerPos);
+            }
+
+            // ---- Intake (gamepad2 triggers) ----
+            double intakePower;
+            if (gamepad2.left_trigger_pressed) {
+                intakePower = -.57;
+            } else if (gamepad2.right_trigger_pressed) {
+                intakePower = .57;
+            } else {
+                intakePower = 0;
+            }
+            Intake.setPower(intakePower);
+
+            // ---- Carrier (gamepad2 bumpers) ----
+            double carrierPower;
+            if (gamepad2.left_bumper) {
+                carrierPower = -1;
+            } else if (gamepad2.right_bumper) {
+                carrierPower = 1;
+            } else {
+                carrierPower = 0;
+            }
+            Carrier.setPower(carrierPower);
+
+            // ---- Outtake (gamepad2) ----
+            if (gamepad2.square) outtakePower = .55;      // base power
+            if (gamepad2.dpad_left) outtakePower = .58;
+            if (gamepad2.dpad_down) outtakePower = .6;
+            if (gamepad2.dpad_right) outtakePower = .62;
+            if (gamepad2.dpad_up) outtakePower = .65;
+            if (gamepad2.triangle) outtakePower = 0;
+            Outtake.setPower(outtakePower);
+            Outtake2.setPower(-outtakePower);
+
+            // ---- Log everything ----
+            double[] frame = new double[COLUMNS];
+            frame[T] = t;
+            frame[FL] = fl;
+            frame[BL] = bl;
+            frame[FR] = fr;
+            frame[BR] = br;
+            frame[OUTTAKE] = outtakePower;
+            frame[OUTTAKE2] = -outtakePower;
+            frame[INTAKE] = intakePower;
+            frame[CARRIER] = carrierPower;
+            frame[FLOWER] = flowerPos;
+            frames.add(frame);
+
+            if (gamepad1.start) break;
+
+            telemetry.addData("Recording", "%.1f / %.0f s", t, RECORD_SECONDS);
+            telemetry.addData("Frames", frames.size());
+            telemetry.update();
+
+            sleep(10);
+        }
+
+        stopAll();
+        saveRecording(batteryVoltage, frames.isEmpty() ? 0 : frames.get(frames.size() - 1)[T]);
+    }
+
+    private void stopAll() {
+        FLW.setPower(0);
+        BLW.setPower(0);
+        FRW.setPower(0);
+        BRW.setPower(0);
+        Outtake.setPower(0);
+        Outtake2.setPower(0);
+        Intake.setPower(0);
+        Carrier.setPower(0);
+    }
+
+    private double getBatteryVoltage() {
+        double result = Double.POSITIVE_INFINITY;
+        for (VoltageSensor sensor : hardwareMap.voltageSensor) {
+            double v = sensor.getVoltage();
+            if (v > 0) result = Math.min(result, v);
+        }
+        return result == Double.POSITIVE_INFINITY ? 12.0 : result;
+    }
+
+    private void saveRecording(double voltage, double duration) {
+        telemetry.addData("Status", "Saving...");
+        telemetry.update();
+        try {
+            File file = new File(FILE_PATH);
+            File dir = file.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+
+            try (BufferedWriter w = new BufferedWriter(new FileWriter(file))) {
+                // Header: voltage at record time, total duration
+                w.write(String.format(Locale.US, "#%.3f,%.3f%n", voltage, duration));
+                for (double[] f : frames) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < f.length; i++) {
+                        if (i > 0) sb.append(',');
+                        sb.append(String.format(Locale.US, "%.4f", f[i])); // NaN -> "NaN"
+                    }
+                    w.write(sb.toString());
+                    w.newLine();
+                }
+            }
+            telemetry.addData("Success", "Saved %d frames (%.1f s)", frames.size(), duration);
+        } catch (Exception e) {
+            telemetry.addData("Error", "Failed to save: " + e.getMessage());
+        }
+        telemetry.update();
+        sleep(2000);
+    }
+}
